@@ -139,6 +139,55 @@ if (oidcIssuer) {
     errors.push("AUTH_OIDC_ISSUER must be a valid absolute URL.");
   }
 }
+const autoProvision =
+  value("AUTH_OIDC_AUTO_PROVISION").toLowerCase() === "true";
+if (autoProvision) {
+  const provisionOrgId = value("AUTH_OIDC_AUTO_PROVISION_ORG_ID");
+  const provisionOrgSlug = value("AUTH_OIDC_AUTO_PROVISION_ORG_SLUG");
+  const provisionRole = value("AUTH_OIDC_AUTO_PROVISION_ROLE") || "viewer";
+  const provisionGroupClaim =
+    value("AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM") || "groups";
+  if (!provisionOrgId && !provisionOrgSlug) {
+    errors.push(
+      "AUTH_OIDC_AUTO_PROVISION=true requires AUTH_OIDC_AUTO_PROVISION_ORG_ID or AUTH_OIDC_AUTO_PROVISION_ORG_SLUG.",
+    );
+  }
+  if (
+    provisionOrgId &&
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      provisionOrgId,
+    )
+  ) {
+    errors.push("AUTH_OIDC_AUTO_PROVISION_ORG_ID must be a UUID.");
+  }
+  const roleKeyPattern = /^[a-z][a-z0-9_-]{0,63}$/;
+  for (const part of provisionRole
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)) {
+    const separator = part.indexOf(":");
+    if (separator === -1) {
+      if (!roleKeyPattern.test(part.toLowerCase())) {
+        errors.push(
+          `AUTH_OIDC_AUTO_PROVISION_ROLE entry "${part}" is not a valid access role key.`,
+        );
+      }
+      continue;
+    }
+    const roleKey = part.slice(0, separator).trim().toLowerCase();
+    const groupsRaw = part.slice(separator + 1).trim();
+    if (!roleKeyPattern.test(roleKey) || !groupsRaw) {
+      errors.push(
+        `AUTH_OIDC_AUTO_PROVISION_ROLE entry "${part}" must be roleKey:group or roleKey:group|group.`,
+      );
+    }
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$/.test(provisionGroupClaim)) {
+    errors.push(
+      "AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM must be a non-empty claim name.",
+    );
+  }
+}
 const supabaseValues = ["AUTH_SUPABASE_URL", "AUTH_SUPABASE_ANON_KEY", "AUTH_SUPABASE_CLIENT_ID", "AUTH_SUPABASE_CLIENT_SECRET"].map(value);
 const supabaseConfigured = supabaseValues.every(Boolean);
 if (supabaseValues.some(Boolean) && !supabaseConfigured) {

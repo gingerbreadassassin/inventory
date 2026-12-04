@@ -10,11 +10,16 @@ import {
   users,
   type UserRecord,
 } from "@/db/schema";
-import { getAuthProviderConfiguration } from "@/lib/auth-provider-config";
+import {
+  extractIdpGroupsFromProfile,
+  getAuthProviderConfiguration,
+  getOidcAutoProvisionConfig,
+} from "@/lib/auth-provider-config";
 import { normalizeUserRole } from "@/lib/auth-roles";
 import { DEFAULT_SESSION_MAX_AGE, withSessionLifetime } from "@/lib/auth-session";
 import { db } from "@/lib/db";
 import { authenticateLocalUser } from "@/lib/local-auth";
+import { displayNameFromExternalProfile } from "@/lib/oidc-provision";
 import { createSupabaseAuthProvider } from "@/lib/supabase-auth-provider";
 import {
   PUBLIC_DEMO_ORGANIZATION_ID,
@@ -232,14 +237,34 @@ export const authConfig = {
         externalProviderIds.has(account.provider)
       ) {
         // External subject identifiers are not local user UUIDs. The API links
-        // a verified provider email to an explicitly provisioned local user.
+        // a verified provider email to a local user (pre-provisioned, or
+        // created when AUTH_OIDC_AUTO_PROVISION is enabled).
         delete token.userId;
         token.authProvider = account.provider;
         token.role = "viewer";
         token.sessionVersion = 1;
+        const profileRecord = profile as Record<string, unknown> | undefined;
         token.externalEmailVerified =
-          (profile as Record<string, unknown> | undefined)?.email_verified ===
-          true;
+          profileRecord?.email_verified === true;
+        const provisionConfig = getOidcAutoProvisionConfig();
+        token.externalGroups = extractIdpGroupsFromProfile(
+          profileRecord,
+          provisionConfig.groupClaim,
+        );
+        const email =
+          typeof token.email === "string"
+            ? token.email
+            : typeof profileRecord?.email === "string"
+              ? profileRecord.email
+              : "";
+        if (email) {
+          token.name = displayNameFromExternalProfile({
+            email,
+            name: typeof token.name === "string" ? token.name : null,
+            profile: profileRecord,
+            nameClaim: provisionConfig.nameClaim,
+          });
+        }
       }
       return token;
     },
@@ -256,6 +281,11 @@ export const authConfig = {
           token.externalEmailVerified === true ||
           // Preserve existing Auth0 sessions across this field rename.
           token.auth0EmailVerified === true;
+        session.user.externalGroups = Array.isArray(token.externalGroups)
+          ? token.externalGroups.filter(
+              (group): group is string => typeof group === "string",
+            )
+          : undefined;
       }
       return session;
     },

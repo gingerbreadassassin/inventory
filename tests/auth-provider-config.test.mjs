@@ -3,9 +3,14 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
+  extractIdpGroupsFromProfile,
   getAuthProviderConfiguration,
+  getOidcAutoProvisionConfig,
   getPublicAuthOptions,
+  parseOidcAutoProvisionRole,
+  resolveOidcAutoProvisionRoleKey,
   validateAuthProviderEnvironment,
+  validateOidcAutoProvisionConfig,
 } from "../lib/auth-provider-config.ts";
 
 test("password login remains the backward-compatible default", () => {
@@ -131,6 +136,131 @@ test("the login page delegates configured providers to Auth.js", async () => {
   assert.match(loginForm, /externalProviders\.map/);
   assert.match(loginForm, /signIn\(providerId/);
   assert.match(sessionTypes, /externalEmailVerified/);
+});
+
+test("OIDC auto-provision is opt-in and requires org targeting when enabled", () => {
+  assert.deepEqual(getOidcAutoProvisionConfig({}), {
+    enabled: false,
+    organizationId: "",
+    organizationSlug: "",
+    roleKey: "viewer",
+    roleMappings: [{ roleKey: "viewer", groups: [] }],
+    groupClaim: "groups",
+    nameClaim: "name",
+  });
+  assert.deepEqual(validateOidcAutoProvisionConfig({}), []);
+  assert.deepEqual(
+    validateOidcAutoProvisionConfig({ AUTH_OIDC_AUTO_PROVISION: "false" }),
+    [],
+  );
+
+  const missingOrg = validateOidcAutoProvisionConfig({
+    AUTH_OIDC_AUTO_PROVISION: "true",
+  });
+  assert.match(missingOrg.join(" "), /ORG_ID or AUTH_OIDC_AUTO_PROVISION_ORG_SLUG/);
+
+  const badId = validateOidcAutoProvisionConfig({
+    AUTH_OIDC_AUTO_PROVISION: "true",
+    AUTH_OIDC_AUTO_PROVISION_ORG_ID: "not-a-uuid",
+  });
+  assert.match(badId.join(" "), /must be a UUID/);
+
+  const ok = validateAuthProviderEnvironment({
+    AUTH_PASSWORD_ENABLED: "true",
+    AUTH_OIDC_AUTO_PROVISION: "true",
+    AUTH_OIDC_AUTO_PROVISION_ORG_ID: "00000000-0000-4000-8000-000000000001",
+    AUTH_OIDC_AUTO_PROVISION_ROLE: "viewer",
+  });
+  assert.deepEqual(ok.errors, []);
+  assert.deepEqual(
+    getOidcAutoProvisionConfig({
+      AUTH_OIDC_AUTO_PROVISION: "true",
+      AUTH_OIDC_AUTO_PROVISION_ORG_SLUG: "Home",
+      AUTH_OIDC_AUTO_PROVISION_ROLE: "Editor",
+      AUTH_OIDC_AUTO_PROVISION_NAME_CLAIM: "preferred_username",
+    }),
+    {
+      enabled: true,
+      organizationId: "",
+      organizationSlug: "home",
+      roleKey: "editor",
+      roleMappings: [{ roleKey: "editor", groups: [] }],
+      groupClaim: "groups",
+      nameClaim: "preferred_username",
+    },
+  );
+});
+
+test("OIDC auto-provision ROLE maps IdP groups with highest listed precedence", () => {
+  const mapped = parseOidcAutoProvisionRole(
+    "admin:inventory-admins|ops,editor:inventory-editors,viewer",
+  );
+  assert.deepEqual(mapped.errors, []);
+  assert.deepEqual(mapped.mappings, [
+    { roleKey: "admin", groups: ["inventory-admins", "ops"] },
+    { roleKey: "editor", groups: ["inventory-editors"] },
+    { roleKey: "viewer", groups: [] },
+  ]);
+  assert.equal(
+    resolveOidcAutoProvisionRoleKey(mapped.mappings, [
+      "inventory-editors",
+      "inventory-admins",
+    ]),
+    "admin",
+  );
+  assert.equal(
+    resolveOidcAutoProvisionRoleKey(mapped.mappings, ["inventory-editors"]),
+    "editor",
+  );
+  assert.equal(
+    resolveOidcAutoProvisionRoleKey(mapped.mappings, ["unrelated"]),
+    "viewer",
+  );
+  assert.equal(
+    resolveOidcAutoProvisionRoleKey(
+      parseOidcAutoProvisionRole("admin:admins,editor:editors").mappings,
+      ["nobody"],
+    ),
+    null,
+  );
+  assert.deepEqual(
+    extractIdpGroupsFromProfile(
+      { groups: ["a", "b", "a"] },
+      "groups",
+    ),
+    ["a", "b"],
+  );
+  assert.deepEqual(
+    extractIdpGroupsFromProfile({ groups: "ops inventory-admins" }, "groups"),
+    ["ops", "inventory-admins"],
+  );
+
+  const config = getOidcAutoProvisionConfig({
+    AUTH_OIDC_AUTO_PROVISION_ROLE:
+      "admin:inventory-admins,editor:inventory-editors,viewer",
+    AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM: "groups",
+  });
+  assert.equal(config.roleKey, "viewer");
+  assert.equal(config.groupClaim, "groups");
+  assert.equal(config.roleMappings[0].roleKey, "admin");
+});
+
+test("identity resolution wires optional OIDC auto-provision", async () => {
+  const [apiAuth, docs, envExample] = await Promise.all([
+    readFile(new URL("../lib/api-auth.ts", import.meta.url), "utf8"),
+    readFile(new URL("../AUTHPROVIDERS.md", import.meta.url), "utf8"),
+    readFile(new URL("../.env.example", import.meta.url), "utf8"),
+  ]);
+  assert.match(apiAuth, /resolveOidcAutoProvisionedUser/);
+  assert.match(apiAuth, /AUTH_OIDC_AUTO_PROVISION/);
+  assert.match(apiAuth, /externalGroups/);
+  assert.match(docs, /AUTH_OIDC_AUTO_PROVISION/);
+  assert.match(docs, /single-tenant/);
+  assert.match(docs, /Group-mapped ROLE/);
+  assert.match(docs, /Fixed ROLE/);
+  assert.match(docs, /silent JWT refresh/);
+  assert.match(envExample, /AUTH_OIDC_AUTO_PROVISION=false/);
+  assert.match(envExample, /syncs membership role/);
 });
 
 test("native provider metadata is deployment-specific and contains no credentials", () => {

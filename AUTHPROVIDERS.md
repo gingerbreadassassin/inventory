@@ -25,23 +25,77 @@ Auth0 can be enabled alongside it.
 
 ## Authentication and authorization
 
-An external provider proves a user's identity. It does not create an Open
-Inventory account, organization, membership, or role.
+An external provider proves a user's identity. By default it does **not** create
+an Open Inventory account, organization, membership, or role. That keeps the
+identity provider from becoming an implicit tenant invite.
 
-For an external login to be accepted:
+For an external login to be accepted (default):
 
 1. An Open Inventory administrator must create a user with the same lowercase
    email address.
 2. The provider must return the standard `email_verified` claim as `true`.
 3. The local user must be active and have an active organization membership.
 
+### Optional single-tenant auto-provision
+
+Home-lab / single-organization deployments can opt in so a verified OIDC (or
+Auth0) email creates the local user and one configured membership on first
+sign-in. **Default is off.** Do not enable this on multi-tenant deployments.
+
+```dotenv
+AUTH_OIDC_AUTO_PROVISION=false
+# Required when AUTO_PROVISION=true:
+AUTH_OIDC_AUTO_PROVISION_ORG_ID=
+# Or instead of ORG_ID:
+# AUTH_OIDC_AUTO_PROVISION_ORG_SLUG=my-org
+# Fixed role for every new membership:
+AUTH_OIDC_AUTO_PROVISION_ROLE=viewer
+# Or map IdP groups → local roles (list highest privilege first; first match wins).
+# A bare role at the end is the fallback when no group matches:
+# AUTH_OIDC_AUTO_PROVISION_ROLE=admin:inventory-admins,editor:inventory-editors,viewer
+# Claim that carries groups (Authentik default: groups). Add the claim via scopes
+# / property mappings so userinfo includes it:
+AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM=groups
+# Optional display-name claim (fallback: email local-part):
+AUTH_OIDC_AUTO_PROVISION_NAME_CLAIM=name
+```
+
+When enabled:
+
+- `email_verified` must be strictly `true` or nothing is created or linked.
+- Missing users are created with a random unusable password hash (SSO-only).
+- Membership role comes from `AUTH_OIDC_AUTO_PROVISION_ROLE`: either a fixed key,
+  or the highest-precedence IdP group match (`admin` before `editor` before
+  `viewer` when listed in that order). Multiple IdP groups per role use `|`
+  (`admin:ops|inventory-admins`).
+- **Group-mapped ROLE** (`role:group,...` with at least one mapped entry): on
+  later verified logins, the membership `roleKey` (and denormalized
+  `users.role`) is re-resolved from current IdP groups and updated only when it
+  differs. No match / no fallback → leave the existing role (membership is not
+  removed). Resolved role missing in the org → leave existing + log error.
+- **Fixed ROLE** (bare key, no group mappings): existing memberships are not
+  overwritten on later logins, so admin edits stick even if the env ROLE later
+  differs.
+- IdP groups come from the JWT/session (`externalGroups`, set from the profile
+  claim at sign-in). They refresh when the JWT is re-issued with a profile
+  (typically at sign-in), not on every silent JWT refresh — re-login to pick up
+  IdP group changes.
+- Inactive local users are never reactivated via SSO.
+- Invalid org id/slug, missing role keys on first provision, or a group map with
+  no match and no fallback for *new* users fail closed (no invented orgs/roles).
+- `SUPERADMIN_EMAILS` is unchanged.
+
+Supabase's `signIn` callback still requires a pre-existing membership unless
+you extend that path separately.
+
 The user-management form currently requires a temporary local password when an
 account is created. It does not need to be shared with an external-only user.
 Open Inventory resolves the user's current membership, role, permissions, and
 active state from its own database on each request.
 
-Provider roles or groups are not imported automatically. Configure access under
-**Settings → Users** and **Settings → Access**.
+For Authentik, ensure the OIDC application maps groups into the configured
+claim (default `groups`) and that `AUTH_OIDC_SCOPES` requests whatever scope
+exposes that claim.
 
 ## Common application settings
 
@@ -306,6 +360,12 @@ can sign the user back in without another password prompt.
 | `AUTH_OIDC_CLIENT_ID` | Empty | OIDC client ID |
 | `AUTH_OIDC_CLIENT_SECRET` | Empty | OIDC client secret |
 | `AUTH_OIDC_SCOPES` | `openid email profile` | Space-separated OIDC scopes |
+| `AUTH_OIDC_AUTO_PROVISION` | `false` | Opt-in: create local user + membership on verified OIDC/Auth0 login |
+| `AUTH_OIDC_AUTO_PROVISION_ORG_ID` | Empty | Target organization UUID (required with slug alternative when enabled) |
+| `AUTH_OIDC_AUTO_PROVISION_ORG_SLUG` | Empty | Target organization slug (alternative to ORG_ID) |
+| `AUTH_OIDC_AUTO_PROVISION_ROLE` | `viewer` | Fixed role key (no overwrite of existing memberships), or `role:group\|group,...` map (highest listed match wins; bare key = fallback; map syncs role on later verified sign-ins) |
+| `AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM` | `groups` | Profile/userinfo claim holding IdP groups |
+| `AUTH_OIDC_AUTO_PROVISION_NAME_CLAIM` | `name` | Profile claim used for display name |
 
 ## Troubleshooting
 
@@ -327,11 +387,15 @@ can sign the user back in without another password prompt.
 
 ### Login succeeds at the provider but Open Inventory remains unauthorized
 
-- Create the user under **Settings → Users** first.
+- Create the user under **Settings → Users** first, **or** enable
+  `AUTH_OIDC_AUTO_PROVISION` with a valid org id/slug and role (single-tenant
+  only).
 - Match the email address exactly; Open Inventory stores it in lowercase.
 - Confirm the provider returns `email_verified: true`.
 - Confirm the local user and organization membership are active.
 - Confirm the user's assigned role still exists.
+- If auto-provision is enabled, check logs for
+  `[oidc-auto-provision]` when org/role config is wrong.
 
 ### OIDC discovery or token validation fails
 

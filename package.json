@@ -94,7 +94,7 @@
     "test:shared-printing": "node --experimental-strip-types --experimental-loader ./tests/support/typescript-paths-loader.mjs --test tests/shared-label-printing*.test.mjs",
     "qa:bulk-count": "node --experimental-strip-types --experimental-loader ./tests/support/typescript-paths-loader.mjs scripts/benchmark-bulk-count.mjs",
     "test:bulk-3d": "node --experimental-test-module-mocks --experimental-strip-types --experimental-loader ./tests/support/typescript-paths-loader.mjs --test tests/inventory-bulk-3d.test.mjs tests/inventory-bulk-3d-route.test.mjs tests/inventory-bulk-3d-jobs.test.mjs",
-    "test:sso": "node --experimental-strip-types --experimental-loader ./tests/support/auth-loader.mjs --test tests/auth-provider-config.test.mjs tests/supabase-auth.test.mjs",
+    "test:sso": "node --experimental-strip-types --experimental-test-module-mocks --experimental-loader ./tests/support/auth-loader.mjs --test tests/auth-provider-config.test.mjs tests/supabase-auth.test.mjs tests/oidc-provision.test.mjs",
     "i18n:sync-native": "node scripts/sync-native-locales.mjs",
     "test:native-auth": "node --experimental-strip-types --experimental-test-module-mocks --experimental-loader ./tests/support/auth-loader.mjs --test tests/native-auth-contract.test.mjs tests/native-browser-auth.test.mjs tests/native-demo-auth.test.mjs",
     "test:inventory-migration": "node --experimental-strip-types --experimental-test-module-mocks --experimental-loader ./tests/support/auth-loader.mjs --test tests/inventory-migration*.test.mjs"

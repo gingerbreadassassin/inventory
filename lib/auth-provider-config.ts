@@ -1,5 +1,161 @@
 export type AuthEnvironment = Record<string, string | undefined>;
 
+export type OidcAutoProvisionRoleMapping = {
+  /** Local access role key. Entries are ordered highest privilege first. */
+  roleKey: string;
+  /**
+   * IdP group names that grant this role. Empty means unconditional fallback
+   * used only when no group-mapped entry matches.
+   */
+  groups: string[];
+};
+
+export type OidcAutoProvisionConfig = {
+  enabled: boolean;
+  organizationId: string;
+  organizationSlug: string;
+  /**
+   * Plain fixed role when ROLE has no group mappings. Prefer
+   * `resolveOidcAutoProvisionRoleKey` when IdP groups are available.
+   */
+  roleKey: string;
+  /** Parsed ROLE map; declaration order = privilege precedence (highest first). */
+  roleMappings: OidcAutoProvisionRoleMapping[];
+  /** Profile/token claim that holds IdP groups (Authentik: `groups`). */
+  groupClaim: string;
+  nameClaim: string;
+};
+
+const roleKeyPattern = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/**
+ * Parse AUTH_OIDC_AUTO_PROVISION_ROLE.
+ *
+ * Forms:
+ * - `viewer` — fixed role for every provisioned user
+ * - `admin:idp-admins|ops,editor:idp-editors,viewer` — group map; first match
+ *   wins (list highest privilege first). A bare role key is the no-match
+ *   fallback.
+ */
+export function parseOidcAutoProvisionRole(
+  raw: string,
+): { mappings: OidcAutoProvisionRoleMapping[]; errors: string[] } {
+  const trimmed = raw.trim();
+  const value = trimmed || "viewer";
+  const errors: string[] = [];
+  const mappings: OidcAutoProvisionRoleMapping[] = [];
+
+  for (const part of value.split(",").map((entry) => entry.trim()).filter(Boolean)) {
+    const separator = part.indexOf(":");
+    if (separator === -1) {
+      const roleKey = part.toLowerCase();
+      if (!roleKeyPattern.test(roleKey)) {
+        errors.push(
+          `AUTH_OIDC_AUTO_PROVISION_ROLE entry "${part}" is not a valid access role key.`,
+        );
+        continue;
+      }
+      mappings.push({ roleKey, groups: [] });
+      continue;
+    }
+
+    const roleKey = part.slice(0, separator).trim().toLowerCase();
+    const groupsRaw = part.slice(separator + 1).trim();
+    if (!roleKeyPattern.test(roleKey)) {
+      errors.push(
+        `AUTH_OIDC_AUTO_PROVISION_ROLE entry "${part}" has an invalid role key.`,
+      );
+      continue;
+    }
+    if (!groupsRaw) {
+      errors.push(
+        `AUTH_OIDC_AUTO_PROVISION_ROLE entry "${part}" must list at least one IdP group after ':'.`,
+      );
+      continue;
+    }
+    const groups = [
+      ...new Set(
+        groupsRaw
+          .split("|")
+          .map((group) => group.trim())
+          .filter(Boolean),
+      ),
+    ];
+    if (groups.length === 0) {
+      errors.push(
+        `AUTH_OIDC_AUTO_PROVISION_ROLE entry "${part}" must list at least one IdP group after ':'.`,
+      );
+      continue;
+    }
+    mappings.push({ roleKey, groups });
+  }
+
+  if (mappings.length === 0 && errors.length === 0) {
+    mappings.push({ roleKey: "viewer", groups: [] });
+  }
+  return { mappings, errors };
+}
+
+/** Normalize IdP group claim values from a userinfo/profile payload. */
+export function extractIdpGroupsFromProfile(
+  profile: Record<string, unknown> | null | undefined,
+  groupClaim: string,
+): string[] {
+  if (!profile || !groupClaim) return [];
+  const raw = profile[groupClaim];
+  if (Array.isArray(raw)) {
+    return [
+      ...new Set(
+        raw
+          .filter((entry): entry is string => typeof entry === "string")
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    // Space- or comma-separated single claim values.
+    return [
+      ...new Set(
+        raw
+          .split(/[,\s]+/)
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }
+  return [];
+}
+
+/**
+ * Pick the highest-precedence role from ROLE mappings given IdP groups.
+ * Returns null when a group map is configured and nothing matches (and no
+ * fallback bare role was provided).
+ */
+export function resolveOidcAutoProvisionRoleKey(
+  mappings: readonly OidcAutoProvisionRoleMapping[],
+  idpGroups: readonly string[],
+): string | null {
+  if (mappings.length === 0) return null;
+
+  const groupSet = new Set(idpGroups);
+  const hasGroupMappings = mappings.some((entry) => entry.groups.length > 0);
+
+  if (!hasGroupMappings) {
+    return mappings[0]?.roleKey ?? null;
+  }
+
+  for (const entry of mappings) {
+    if (entry.groups.length === 0) continue;
+    if (entry.groups.some((group) => groupSet.has(group))) {
+      return entry.roleKey;
+    }
+  }
+
+  const fallback = mappings.find((entry) => entry.groups.length === 0);
+  return fallback?.roleKey ?? null;
+}
+
 export type ExternalAuthProviderOption = {
   id: string;
   name: string;
@@ -73,6 +229,65 @@ function booleanValue(
   if (!configured) return fallback;
   if (!["true", "false"].includes(configured)) return fallback;
   return configured === "true";
+}
+
+const provisionOrgIdPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Opt-in single-tenant OIDC/Auth0 auto-provision settings. Default OFF. */
+export function getOidcAutoProvisionConfig(
+  environment: AuthEnvironment = process.env,
+): OidcAutoProvisionConfig {
+  const { mappings } = parseOidcAutoProvisionRole(
+    value(environment, "AUTH_OIDC_AUTO_PROVISION_ROLE"),
+  );
+  const fixedOrFallback =
+    mappings.find((entry) => entry.groups.length === 0)?.roleKey ??
+    mappings[0]?.roleKey ??
+    "viewer";
+
+  return {
+    enabled: booleanValue(environment, "AUTH_OIDC_AUTO_PROVISION", false),
+    organizationId: value(environment, "AUTH_OIDC_AUTO_PROVISION_ORG_ID"),
+    organizationSlug: value(
+      environment,
+      "AUTH_OIDC_AUTO_PROVISION_ORG_SLUG",
+    ).toLowerCase(),
+    roleKey: fixedOrFallback,
+    roleMappings: mappings,
+    groupClaim:
+      value(environment, "AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM") || "groups",
+    nameClaim:
+      value(environment, "AUTH_OIDC_AUTO_PROVISION_NAME_CLAIM") || "name",
+  };
+}
+
+/** Validate env shape when auto-provision is enabled. Does not hit the database. */
+export function validateOidcAutoProvisionConfig(
+  environment: AuthEnvironment = process.env,
+): string[] {
+  const config = getOidcAutoProvisionConfig(environment);
+  if (!config.enabled) return [];
+
+  const errors: string[] = [];
+  if (!config.organizationId && !config.organizationSlug) {
+    errors.push(
+      "AUTH_OIDC_AUTO_PROVISION=true requires AUTH_OIDC_AUTO_PROVISION_ORG_ID or AUTH_OIDC_AUTO_PROVISION_ORG_SLUG.",
+    );
+  }
+  if (config.organizationId && !provisionOrgIdPattern.test(config.organizationId)) {
+    errors.push("AUTH_OIDC_AUTO_PROVISION_ORG_ID must be a UUID.");
+  }
+  const { errors: roleErrors } = parseOidcAutoProvisionRole(
+    value(environment, "AUTH_OIDC_AUTO_PROVISION_ROLE"),
+  );
+  errors.push(...roleErrors);
+  if (!config.groupClaim || !/^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$/.test(config.groupClaim)) {
+    errors.push(
+      "AUTH_OIDC_AUTO_PROVISION_GROUP_CLAIM must be a non-empty claim name.",
+    );
+  }
+  return errors;
 }
 
 function hasCompleteValues(...values: string[]) {
@@ -267,6 +482,7 @@ export function validateAuthProviderEnvironment(
   if (configuration.supabase && configuration.oidc?.id === "supabase") {
     errors.push("The generic OIDC provider cannot use the ID supabase while Supabase OAuth is configured.");
   }
+  errors.push(...validateOidcAutoProvisionConfig(environment));
   const demoEnabled =
     value(environment, "DEMO_ACCESS_ENABLED").toLowerCase() === "true";
   if (

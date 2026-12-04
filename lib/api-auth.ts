@@ -48,6 +48,7 @@ import {
   type OrganizationMembershipSummary,
   type OrganizationSummary,
 } from "@/lib/organizations";
+import { resolveOidcAutoProvisionedUser } from "@/lib/oidc-provision";
 import { resolveResourceId } from "@/lib/resource-slugs";
 
 export type { ApiScope } from "@/lib/auth-roles";
@@ -385,22 +386,39 @@ export async function getSessionIdentity(
   }
 
   // External identities are accepted only when their provider verified the
-  // email and an administrator already provisioned it into an organization.
-  // This keeps the identity provider from becoming an implicit tenant invite.
+  // email and a matching local user exists (pre-provisioned, or created via
+  // opt-in AUTH_OIDC_AUTO_PROVISION for single-tenant deployments).
   const mayLinkByEmail =
     session.user.authProvider === "local" ||
     session.user.externalEmailVerified;
+  const isExternalSession =
+    !isDemoSession &&
+    session.user.authProvider !== "local";
   if (
     !user &&
     !isDemoSession &&
     mayLinkByEmail &&
     session.user.email
   ) {
+    const email = session.user.email.trim().toLowerCase();
     [user] = await db
       .select()
       .from(users)
-      .where(eq(users.email, session.user.email.trim().toLowerCase()))
+      .where(eq(users.email, email))
       .limit(1);
+
+    if (isExternalSession && session.user.externalEmailVerified === true) {
+      // Idempotent: creates user+membership when missing, ensures membership for
+      // an existing active user, and (with a group-mapped ROLE) syncs role from
+      // session externalGroups. Skips when the flag is off.
+      const provisioned = await resolveOidcAutoProvisionedUser({
+        email,
+        name: session.user.name,
+        emailVerified: true,
+        groups: session.user.externalGroups,
+      });
+      if (provisioned) user = provisioned;
+    }
   }
 
   if (user) {
